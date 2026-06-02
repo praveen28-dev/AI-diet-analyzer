@@ -1,6 +1,6 @@
 # AI Diet Analyzer
 
-A Streamlit app that estimates BMI, calorie targets, macros, and generates a personalized meal plan with AI.
+A Streamlit app that estimates BMI, calorie targets, macros, and generates a personalized meal plan with AI. It also adds practical meal timing, budget-aware shopping notes, daily habits, food swaps, and image-based food analysis from an uploaded photo for real-world use.
 
 ## Run
 

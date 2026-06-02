@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import base64
 from dataclasses import dataclass
 from typing import Any
 
@@ -10,6 +11,12 @@ from dotenv import load_dotenv
 
 GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
 DEFAULT_MODEL = "llama-3.3-70b-versatile"
+VISION_MODEL = "meta-llama/llama-4-scout-17b-16e-instruct"
+MUSCLE_GAIN_GOAL = "Muscle gain"
+DEFAULT_DINNER_TIME = "07:30 PM"
+DEFAULT_SNACK_TIME = "04:00 PM"
+PANEL_OPEN = "<div class='panel'>"
+PANEL_CLOSE = "</div>"
 
 load_dotenv()
 
@@ -41,7 +48,7 @@ ACTIVITY_MULTIPLIERS = {
 GOAL_CALORIE_ADJUSTMENTS = {
     "Weight loss": -450,
     "Maintain weight": 0,
-    "Muscle gain": 300,
+    MUSCLE_GAIN_GOAL: 300,
 }
 
 
@@ -50,16 +57,36 @@ st.set_page_config(page_title="AI Diet Analyzer", page_icon="🥗", layout="wide
 st.markdown(
     """
     <style>
+        .stApp {
+            background:
+                radial-gradient(circle at top left, rgba(15, 118, 110, 0.14), transparent 32%),
+                radial-gradient(circle at top right, rgba(59, 130, 246, 0.12), transparent 28%),
+                linear-gradient(180deg, #08111f 0%, #0b1220 100%);
+        }
+        .block-container {
+            padding-top: 1.1rem;
+            padding-bottom: 2rem;
+        }
         .hero {
             padding: 1.2rem 1.4rem;
             border-radius: 18px;
-            background: linear-gradient(135deg, #0f172a 0%, #1e293b 55%, #0f766e 100%);
+            background: linear-gradient(135deg, #0f172a 0%, #1e293b 48%, #0f766e 100%);
             color: #f8fafc;
             box-shadow: 0 12px 32px rgba(15, 23, 42, 0.25);
             margin-bottom: 1rem;
         }
         .hero h1 { margin: 0; font-size: 2.1rem; }
         .hero p { margin: 0.35rem 0 0; color: #dbeafe; }
+        .panel {
+            padding: 1rem 1.05rem;
+            border-radius: 18px;
+            background: rgba(15, 23, 42, 0.62);
+            border: 1px solid rgba(148, 163, 184, 0.16);
+            box-shadow: 0 10px 24px rgba(2, 6, 23, 0.22);
+        }
+        .panel h3, .panel h4 {
+            margin-top: 0;
+        }
         .metric-card {
             padding: 1rem;
             border-radius: 16px;
@@ -79,6 +106,14 @@ st.markdown(
             font-weight: 700;
             color: #0f172a;
             margin: 0;
+        }
+        .stTabs [data-baseweb="tab-list"] {
+            gap: 0.5rem;
+        }
+        .stTabs [data-baseweb="tab"] {
+            border-radius: 999px;
+            padding: 0.4rem 0.8rem;
+            background: rgba(15, 23, 42, 0.6);
         }
     </style>
     """,
@@ -134,7 +169,7 @@ def calculate_tdee(profile: DietProfile) -> float:
 def estimate_targets(profile: DietProfile) -> dict[str, float | dict[str, float]]:
     tdee = calculate_tdee(profile)
     calorie_target = max(1200, tdee + GOAL_CALORIE_ADJUSTMENTS.get(profile.goal, 0))
-    if profile.goal == "Muscle gain":
+    if profile.goal == MUSCLE_GAIN_GOAL:
         protein_g = round(profile.weight_kg * 2.0, 0)
     else:
         protein_g = round(profile.weight_kg * 1.6, 0)
@@ -151,11 +186,93 @@ def estimate_targets(profile: DietProfile) -> dict[str, float | dict[str, float]
     }
 
 
+def build_meal_timing(meals_per_day: int) -> list[dict[str, str]]:
+    templates = {
+        3: [("Breakfast", "08:00 AM"), ("Lunch", "01:00 PM"), ("Dinner", DEFAULT_DINNER_TIME)],
+        4: [("Breakfast", "08:00 AM"), ("Lunch", "12:30 PM"), ("Snack", DEFAULT_SNACK_TIME), ("Dinner", DEFAULT_DINNER_TIME)],
+        5: [
+            ("Breakfast", "07:30 AM"),
+            ("Mid-morning snack", "10:30 AM"),
+            ("Lunch", "01:00 PM"),
+            ("Snack", DEFAULT_SNACK_TIME),
+            ("Dinner", DEFAULT_DINNER_TIME),
+        ],
+        6: [
+            ("Breakfast", "07:00 AM"),
+            ("Snack", "09:30 AM"),
+            ("Lunch", "12:30 PM"),
+            ("Snack", "03:30 PM"),
+            ("Dinner", "07:00 PM"),
+            ("Light snack", "09:00 PM"),
+        ],
+    }
+    selected = templates.get(meals_per_day, templates[4])
+    return [{"meal": meal, "time": time} for meal, time in selected]
+
+
+def build_practical_swaps(profile: DietProfile) -> list[str]:
+    swaps = [
+        "If you miss a meal, use a protein-forward backup like yogurt, eggs, tofu, or a protein shake.",
+        "Keep fruit, nuts, roasted chana, or hummus around so you do not default to packaged snacks.",
+    ]
+
+    diet_type = profile.diet_type.lower()
+    allergies = profile.allergies.lower()
+    conditions = profile.medical_conditions.lower()
+
+    if "vegan" in diet_type:
+        swaps.append("Replace dairy with soy milk, tofu, tempeh, or unsweetened plant yogurt.")
+    elif "vegetarian" in diet_type:
+        swaps.append("Replace meat-based protein with paneer, tofu, lentils, chickpeas, or soy chunks.")
+
+    if "low-carb" in diet_type:
+        swaps.append("Use cauliflower rice, extra vegetables, and salad instead of larger rice or roti portions.")
+
+    if "diabetes" in conditions:
+        swaps.append("Prioritize high-fiber carbs, avoid sugary drinks, and pair carbs with protein or fat.")
+
+    if "hypertension" in conditions or "blood pressure" in conditions:
+        swaps.append("Choose low-sodium foods, limit pickles and packaged snacks, and season with herbs and lemon.")
+
+    if allergies:
+        swaps.append(f"Double-check labels for {profile.allergies} and keep a safe substitute meal ready.")
+
+    return swaps
+
+
+def build_affordable_shopping_notes(profile: DietProfile, targets: dict[str, Any]) -> list[str]:
+    notes = [
+        "Buy proteins in bulk where possible and rotate between eggs, lentils, dairy, tofu, and chicken/fish.",
+        "Choose seasonal vegetables and fruit to reduce the weekly bill.",
+        f"For a {int(targets['calorie_target'])}-calorie plan, prep 2 to 3 core proteins and 2 carb bases for the week.",
+    ]
+
+    if profile.goal == "Weight loss":
+        notes.append("Use smaller snack portions and keep calorie-dense extras like nuts and cheese measured.")
+    elif profile.goal == MUSCLE_GAIN_GOAL:
+        notes.append("Batch-cook protein portions and keep easy calorie boosters like rice, oats, milk, and peanut butter ready.")
+
+    return notes
+
+
+def build_daily_habits(profile: DietProfile) -> list[str]:
+    habits = [
+        "Drink a glass of water before each meal to improve consistency and appetite control.",
+        "Walk for 10 minutes after one or two meals to support digestion and daily activity.",
+        "Pack tomorrow's breakfast or lunch the night before if your mornings are busy.",
+    ]
+
+    if profile.notes:
+        habits.append(f"Apply your note: {profile.notes}")
+
+    return habits
+
+
 def build_prompt(profile: DietProfile, bmi: float, bmi_category: str, targets: dict[str, Any]) -> str:
     return f"""
 You are a certified nutrition assistant. Create a practical, healthy diet plan.
 Return STRICT JSON only with keys:
-summary, calorie_target, macro_breakdown, meal_plan, grocery_list, hydration, warnings, habit_tips.
+summary, calorie_target, macro_breakdown, meal_plan, grocery_list, hydration, warnings, habit_tips, meal_timing, practical_swaps, shopping_notes, daily_habits.
 
 User profile:
 - Age: {profile.age}
@@ -183,13 +300,15 @@ Rules:
 - Avoid foods that conflict with allergies/medical conditions.
 - Include a sample meal plan for one day.
 - Mention if medical advice is needed for any condition.
+- Include meal timing and simple practical swaps.
+- Include shopping notes that help with budget and meal prep.
 - Keep the JSON compact and valid.
 """.strip()
 
 
 def extract_json_block(text: str) -> dict[str, Any]:
     candidate = text.strip()
-    match = re.search(r"```json\s*(\{.*?\})\s*```", candidate, re.S)
+    match = re.search(r"```json\s*(\{[^\}]*\})\s*```", candidate, re.S)
     if match:
         candidate = match.group(1)
     else:
@@ -197,6 +316,12 @@ def extract_json_block(text: str) -> dict[str, Any]:
         if match:
             candidate = match.group(0)
     return json.loads(candidate)
+
+
+def image_to_data_url(image_file: Any) -> str:
+    mime_type = getattr(image_file, "type", None) or "image/jpeg"
+    encoded_image = base64.b64encode(image_file.getvalue()).decode("utf-8")
+    return f"data:{mime_type};base64,{encoded_image}"
 
 
 @st.cache_resource(show_spinner="Loading Groq client …")
@@ -238,6 +363,63 @@ def call_groq(profile: DietProfile, bmi: float, bmi_category: str, targets: dict
     return extract_json_block(content)
 
 
+def build_food_image_prompt(profile: DietProfile) -> str:
+    return f"""
+You are a nutrition assistant analyzing a food photo.
+Return STRICT JSON only with keys:
+food_name, confidence, portion_assessment, estimated_calories, macro_estimate, micronutrient_estimate, health_notes, safer_swaps, limitations.
+
+User context:
+- Diet type: {profile.diet_type}
+- Goal: {profile.goal}
+- Allergies: {profile.allergies or 'None'}
+- Medical conditions: {profile.medical_conditions or 'None'}
+- Cuisine preference: {profile.cuisine}
+
+Rules:
+- Identify the most likely food items visible in the image.
+- Estimate calories, protein, carbs, fat, and notable micronutrients using practical ranges.
+- If the image is unclear, say so and lower confidence.
+- Call out likely allergens or health concerns if visible.
+- Keep the JSON compact and valid.
+""".strip()
+
+
+def call_food_vision(profile: DietProfile, image_file: Any, api_key: str) -> dict[str, Any] | None:
+    if not api_key or image_file is None:
+        return None
+
+    payload = {
+        "model": VISION_MODEL,
+        "temperature": 0.2,
+        "response_format": {"type": "json_object"},
+        "messages": [
+            {
+                "role": "system",
+                "content": "You analyze food images carefully and return valid JSON only.",
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": build_food_image_prompt(profile)},
+                    {"type": "image_url", "image_url": {"url": image_to_data_url(image_file)}},
+                ],
+            },
+        ],
+    }
+
+    response = requests.post(
+        GROQ_API_URL,
+        headers=groq_headers(api_key),
+        json=payload,
+        timeout=90,
+    )
+    response.raise_for_status()
+    data = response.json()
+    content = data["choices"][0]["message"]["content"]
+    return extract_json_block(content)
+
+
 def fallback_plan(profile: DietProfile, bmi: float, bmi_category: str, targets: dict[str, Any]) -> dict[str, Any]:
     return {
         "summary": (
@@ -246,6 +428,7 @@ def fallback_plan(profile: DietProfile, bmi: float, bmi_category: str, targets: 
         ),
         "calorie_target": targets["calorie_target"],
         "macro_breakdown": targets["macros"],
+        "meal_timing": build_meal_timing(profile.meals_per_day),
         "meal_plan": [
             {
                 "meal": "Breakfast",
@@ -267,12 +450,48 @@ def fallback_plan(profile: DietProfile, bmi: float, bmi_category: str, targets: 
         "grocery_list": ["Oats", "Greek yogurt", "Eggs", "Rice", "Tofu", "Chicken", "Vegetables", "Fruits"],
         "hydration": "Aim for 2.5-3.5 liters of water per day unless your doctor advised otherwise.",
         "warnings": ["This is general guidance and not a substitute for medical advice."],
-        "habit_tips": [
+        "habit_tips": build_daily_habits(profile),
+        "practical_swaps": build_practical_swaps(profile),
+        "shopping_notes": build_affordable_shopping_notes(profile, targets),
+        "daily_habits": [
+            "Use a plate model: half vegetables, one-quarter protein, one-quarter carbs.",
+            "Prepare snack boxes in advance to avoid impulsive food choices.",
+        ],
+    }
+
+
+def normalize_plan(plan: dict[str, Any], profile: DietProfile, bmi: float, bmi_category: str, targets: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(plan)
+    merged.setdefault("meal_timing", build_meal_timing(profile.meals_per_day))
+    merged.setdefault("practical_swaps", build_practical_swaps(profile))
+    merged.setdefault("shopping_notes", build_affordable_shopping_notes(profile, targets))
+    merged.setdefault("daily_habits", build_daily_habits(profile))
+    merged.setdefault("summary", f"Personalized diet plan generated for BMI {bmi} ({bmi_category}).")
+    merged.setdefault("calorie_target", targets["calorie_target"])
+    merged.setdefault("macro_breakdown", targets["macros"])
+    merged.setdefault("habit_tips", [
             "Build each meal around protein, vegetables, and high-fiber carbs.",
             "Keep sugary drinks and ultra-processed snacks occasional.",
             "Track portions for 1-2 weeks and adjust based on progress.",
-        ],
-    }
+        ])
+    return merged
+
+
+def normalize_food_analysis(result: dict[str, Any] | None) -> dict[str, Any]:
+    if not result:
+        return {}
+
+    normalized = dict(result)
+    normalized.setdefault("food_name", "Unknown food")
+    normalized.setdefault("confidence", "Low")
+    normalized.setdefault("portion_assessment", "Unable to assess portion size precisely.")
+    normalized.setdefault("estimated_calories", "Estimate unavailable")
+    normalized.setdefault("macro_estimate", {})
+    normalized.setdefault("micronutrient_estimate", {})
+    normalized.setdefault("health_notes", ["This is an image-based estimate, not a lab measurement."])
+    normalized.setdefault("safer_swaps", [])
+    normalized.setdefault("limitations", ["The image may not show hidden ingredients, oils, or sauces."])
+    return normalized
 
 
 def render_metrics(bmi: float, bmi_category: str, targets: dict[str, Any]) -> None:
@@ -289,6 +508,35 @@ def render_metrics(bmi: float, bmi_category: str, targets: dict[str, Any]) -> No
                 f"<div class='metric-card'><div class='small-label'>{label}</div><p class='big-value'>{value}</p></div>",
                 unsafe_allow_html=True,
             )
+
+
+def render_item(item: Any, bullet_prefix: str = "- ") -> None:
+    if isinstance(item, dict):
+        parts = []
+        if item.get("meal"):
+            parts.append(str(item["meal"]))
+        if item.get("time"):
+            parts.append(str(item["time"]))
+        if item.get("items"):
+            parts.append(str(item["items"]))
+        if item.get("description"):
+            parts.append(str(item["description"]))
+        st.write(" - ".join(parts) if parts else str(item))
+    else:
+        st.write(f"{bullet_prefix}{item}")
+
+
+def render_section_list(items: Any, bullet_prefix: str = "- ") -> None:
+    if isinstance(items, list):
+        for item in items:
+            render_item(item, bullet_prefix)
+    elif items:
+        st.write(items)
+
+
+def render_list_section(title: str, items: Any, bullet_prefix: str = "- ") -> None:
+    st.markdown(f"#### {title}")
+    render_section_list(items, bullet_prefix)
 
 
 with st.sidebar:
@@ -310,6 +558,11 @@ with st.sidebar:
     allergies = st.text_input("Allergies or ingredients to avoid", placeholder="e.g. peanuts, shellfish")
     medical_conditions = st.text_input("Medical conditions", placeholder="e.g. diabetes, hypertension")
     notes = st.text_area("Extra notes", placeholder="Budget, food preferences, training schedule, etc.")
+    food_image = st.file_uploader(
+        "Upload a food photo",
+        type=["png", "jpg", "jpeg", "webp"],
+        help="Upload a meal image to analyze the food, calories, macros, and likely micronutrients.",
+    )
 
     analyze = st.button("Analyze Diet Plan", use_container_width=True, type="primary")
 
@@ -331,12 +584,29 @@ profile = DietProfile(
 
 bmi, bmi_category = calculate_bmi(profile.weight_kg, profile.height_cm)
 targets = estimate_targets(profile)
-render_metrics(bmi, bmi_category, targets)
+
+summary_cols = st.columns(4)
+summary_cards = [
+    ("BMI", f"{bmi}"),
+    ("Category", bmi_category),
+    ("Calories", f"{int(targets['calorie_target'])} kcal"),
+    ("Meals", f"{profile.meals_per_day}/day"),
+]
+for col, (label, value) in zip(summary_cols, summary_cards):
+    with col:
+        st.markdown(
+            f"<div class='metric-card'><div class='small-label'>{label}</div><p class='big-value'>{value}</p></div>",
+            unsafe_allow_html=True,
+        )
 
 left_col, right_col = st.columns([1.2, 0.8], gap="large")
 
 with left_col:
-    st.markdown("### AI Meal Plan")
+    plan_tab, food_tab = st.tabs(["Meal Plan", "Food Scan"])
+
+    with plan_tab:
+        st.markdown(PANEL_OPEN, unsafe_allow_html=True)
+        st.markdown("### AI Meal Plan")
     if analyze:
         with st.spinner("Generating your personalized diet plan …"):
             try:
@@ -347,38 +617,86 @@ with left_col:
     else:
         ai_plan = None
 
-    plan = ai_plan or fallback_plan(profile, bmi, bmi_category, targets)
+    plan = normalize_plan(ai_plan or fallback_plan(profile, bmi, bmi_category, targets), profile, bmi, bmi_category, targets)
 
-    st.success(plan.get("summary", "Personalized diet plan generated."))
-    st.write("**Daily target:**", f"{int(plan.get('calorie_target', targets['calorie_target']))} kcal")
+    if food_image:
+        with st.spinner("Analyzing the food photo …"):
+            try:
+                food_analysis = normalize_food_analysis(call_food_vision(profile, food_image, api_key))
+            except Exception as exc:
+                food_analysis = normalize_food_analysis(None)
+                st.warning(f"Food image analysis failed. Details: {exc}")
+    else:
+        food_analysis = {}
 
-    macro = plan.get("macro_breakdown", targets["macros"])
-    macro_cols = st.columns(3)
-    macro_values = [
-        ("Protein", macro.get("protein_g", targets["macros"]["protein_g"]), "g"),
-        ("Carbs", macro.get("carbs_g", targets["macros"]["carbs_g"]), "g"),
-        ("Fat", macro.get("fat_g", targets["macros"]["fat_g"]), "g"),
-    ]
-    for col, (label, value, unit) in zip(macro_cols, macro_values):
-        with col:
-            st.metric(label, f"{value} {unit}")
+        st.success(plan.get("summary", "Personalized diet plan generated."))
+        st.write("**Daily target:**", f"{int(plan.get('calorie_target', targets['calorie_target']))} kcal")
 
-    st.markdown("#### Suggested Meal Plan")
-    for item in plan.get("meal_plan", []):
-        meal_name = item.get("meal", "Meal")
-        meal_desc = item.get("items", item.get("description", ""))
-        st.markdown(f"**{meal_name}**")
-        st.write(meal_desc)
+        macro = plan.get("macro_breakdown", targets["macros"])
+        macro_cols = st.columns(3)
+        macro_values = [
+            ("Protein", macro.get("protein_g", targets["macros"]["protein_g"]), "g"),
+            ("Carbs", macro.get("carbs_g", targets["macros"]["carbs_g"]), "g"),
+            ("Fat", macro.get("fat_g", targets["macros"]["fat_g"]), "g"),
+        ]
+        for col, (label, value, unit) in zip(macro_cols, macro_values):
+            with col:
+                st.metric(label, f"{value} {unit}")
+
+        st.markdown("#### Suggested Meal Plan")
+        for item in plan.get("meal_plan", []):
+            meal_name = item.get("meal", "Meal")
+            meal_desc = item.get("items", item.get("description", ""))
+            st.markdown(f"**{meal_name}**")
+            st.write(meal_desc)
+
+        render_list_section("Meal Timing", plan.get("meal_timing", []))
+        render_list_section("Practical Swaps", plan.get("practical_swaps", []))
+
+        if food_analysis:
+            st.markdown("### Food Photo Analysis")
+            st.success(f"Identified food: {food_analysis.get('food_name', 'Unknown food')}")
+            st.write("**Confidence:**", food_analysis.get("confidence", "Unknown"))
+            st.write("**Portion assessment:**", food_analysis.get("portion_assessment", "Unavailable"))
+            st.write("**Estimated calories:**", food_analysis.get("estimated_calories", "Unavailable"))
+
+            macro_estimate = food_analysis.get("macro_estimate", {})
+            if isinstance(macro_estimate, dict) and macro_estimate:
+                macro_cols = st.columns(3)
+                macro_pairs = [
+                    ("Protein", macro_estimate.get("protein_g", "n/a"), "g"),
+                    ("Carbs", macro_estimate.get("carbs_g", "n/a"), "g"),
+                    ("Fat", macro_estimate.get("fat_g", "n/a"), "g"),
+                ]
+                for col, (label, value, unit) in zip(macro_cols, macro_pairs):
+                    with col:
+                        st.metric(label, f"{value} {unit}")
+
+            st.markdown("#### Micronutrients")
+            micronutrients = food_analysis.get("micronutrient_estimate", {})
+            render_section_list(micronutrients.items() if isinstance(micronutrients, dict) else micronutrients)
+
+            render_list_section("Health Notes", food_analysis.get("health_notes", []))
+            render_list_section("Safer Swaps", food_analysis.get("safer_swaps", []))
+            render_list_section("Analysis Limitations", food_analysis.get("limitations", []))
+
+        st.markdown(PANEL_CLOSE, unsafe_allow_html=True)
+
+    with food_tab:
+        st.markdown(PANEL_OPEN, unsafe_allow_html=True)
+        st.markdown("### Image Upload")
+        st.caption("Upload a meal photo to identify the food and estimate nutrition. Camera access is not required.")
+        if food_image:
+            st.image(food_image, use_container_width=True)
+        else:
+            st.info("Upload a clear photo of a meal from your device to analyze it.")
+        st.markdown(PANEL_CLOSE, unsafe_allow_html=True)
 
 with right_col:
+    st.markdown(PANEL_OPEN, unsafe_allow_html=True)
     st.markdown("### Guidance")
-    st.markdown("#### Grocery List")
-    grocery_list = plan.get("grocery_list", [])
-    if isinstance(grocery_list, list):
-        for item in grocery_list:
-            st.write(f"- {item}")
-    else:
-        st.write(grocery_list)
+    render_list_section("Grocery List", plan.get("grocery_list", []))
+    render_list_section("Shopping Notes", plan.get("shopping_notes", []))
 
     st.markdown("#### Hydration")
     st.write(plan.get("hydration", "Drink enough water throughout the day."))
@@ -391,12 +709,8 @@ with right_col:
     elif warnings:
         st.warning(str(warnings))
 
-    tips = plan.get("habit_tips", [])
-    st.markdown("#### Habit Tips")
-    if isinstance(tips, list):
-        for tip in tips:
-            st.write(f"- {tip}")
-    elif tips:
-        st.write(tips)
+    render_list_section("Habit Tips", plan.get("habit_tips", []))
+    render_list_section("Daily Habits", plan.get("daily_habits", []))
+    st.markdown(PANEL_CLOSE, unsafe_allow_html=True)
 
 st.caption("Configure GROQ_API_KEY in the .env file to enable AI-generated recommendations.")
