@@ -1,7 +1,6 @@
 import json
 import os
 import re
-import base64
 from dataclasses import dataclass
 from typing import Any
 
@@ -11,7 +10,7 @@ from dotenv import load_dotenv
 
 GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
 DEFAULT_MODEL = "llama-3.3-70b-versatile"
-VISION_MODEL = "meta-llama/llama-4-scout-17b-16e-instruct"
+VISION_MODEL = "llama-3.2-90b-vision-preview"
 MUSCLE_GAIN_GOAL = "Muscle gain"
 DEFAULT_DINNER_TIME = "07:30 PM"
 DEFAULT_SNACK_TIME = "04:00 PM"
@@ -306,6 +305,29 @@ Rules:
 """.strip()
 
 
+def build_food_image_prompt(profile: DietProfile) -> str:
+    """Build prompt for food image vision analysis."""
+    return f"""
+Analyze this food image and provide nutritional estimates.
+Return STRICT JSON only with keys:
+food_name, confidence, portion_assessment, estimated_calories, macro_estimate, micronutrient_estimate, health_notes, safer_swaps, limitations.
+
+User context:
+- Diet type: {profile.diet_type}
+- Goal: {profile.goal}
+- Allergies: {profile.allergies or 'None'}
+- Medical conditions: {profile.medical_conditions or 'None'}
+
+Rules:
+- Identify the food items visible
+- Estimate portion size and calories
+- Provide macro breakdown (protein, carbs, fat in grams)
+- Note key micronutrients
+- Suggest healthier swaps if relevant
+- Mention analysis limitations
+""".strip()
+
+
 def extract_json_block(text: str) -> dict[str, Any]:
     candidate = text.strip()
     match = re.search(r"```json\s*(\{[^\}]*\})\s*```", candidate, re.S)
@@ -316,12 +338,6 @@ def extract_json_block(text: str) -> dict[str, Any]:
         if match:
             candidate = match.group(0)
     return json.loads(candidate)
-
-
-def image_to_data_url(image_file: Any) -> str:
-    mime_type = getattr(image_file, "type", None) or "image/jpeg"
-    encoded_image = base64.b64encode(image_file.getvalue()).decode("utf-8")
-    return f"data:{mime_type};base64,{encoded_image}"
 
 
 @st.cache_resource(show_spinner="Loading Groq client …")
@@ -363,61 +379,52 @@ def call_groq(profile: DietProfile, bmi: float, bmi_category: str, targets: dict
     return extract_json_block(content)
 
 
-def build_food_image_prompt(profile: DietProfile) -> str:
-    return f"""
-You are a nutrition assistant analyzing a food photo.
-Return STRICT JSON only with keys:
-food_name, confidence, portion_assessment, estimated_calories, macro_estimate, micronutrient_estimate, health_notes, safer_swaps, limitations.
-
-User context:
-- Diet type: {profile.diet_type}
-- Goal: {profile.goal}
-- Allergies: {profile.allergies or 'None'}
-- Medical conditions: {profile.medical_conditions or 'None'}
-- Cuisine preference: {profile.cuisine}
-
-Rules:
-- Identify the most likely food items visible in the image.
-- Estimate calories, protein, carbs, fat, and notable micronutrients using practical ranges.
-- If the image is unclear, say so and lower confidence.
-- Call out likely allergens or health concerns if visible.
-- Keep the JSON compact and valid.
-""".strip()
-
-
-def call_food_vision(profile: DietProfile, image_file: Any, api_key: str) -> dict[str, Any] | None:
-    if not api_key or image_file is None:
+def call_food_vision(profile: DietProfile, food_image: Any, api_key: str) -> dict[str, Any] | None:
+    """Call Groq vision API to analyze food image."""
+    if not api_key or not food_image:
         return None
-
+    
+    import base64
+    
+    # Convert image to base64
+    image_data = food_image.getvalue()
+    base64_image = base64.b64encode(image_data).decode('utf-8')
+    
     payload = {
-        "model": VISION_MODEL,
-        "temperature": 0.2,
-        "response_format": {"type": "json_object"},
+        "model": "llama-3.2-90b-vision-preview",
+        "temperature": 0.3,
         "messages": [
-            {
-                "role": "system",
-                "content": "You analyze food images carefully and return valid JSON only.",
-            },
             {
                 "role": "user",
                 "content": [
-                    {"type": "text", "text": build_food_image_prompt(profile)},
-                    {"type": "image_url", "image_url": {"url": image_to_data_url(image_file)}},
-                ],
-            },
+                    {
+                        "type": "text",
+                        "text": build_food_image_prompt(profile)
+                    },
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": f"data:image/jpeg;base64,{base64_image}"
+                        }
+                    }
+                ]
+            }
         ],
     }
-
-    response = requests.post(
-        GROQ_API_URL,
-        headers=groq_headers(api_key),
-        json=payload,
-        timeout=90,
-    )
-    response.raise_for_status()
-    data = response.json()
-    content = data["choices"][0]["message"]["content"]
-    return extract_json_block(content)
+    
+    try:
+        response = requests.post(
+            GROQ_API_URL,
+            headers=groq_headers(api_key),
+            json=payload,
+            timeout=90,
+        )
+        response.raise_for_status()
+        data = response.json()
+        content = data["choices"][0]["message"]["content"]
+        return extract_json_block(content)
+    except Exception:
+        return None
 
 
 def fallback_plan(profile: DietProfile, bmi: float, bmi_category: str, targets: dict[str, Any]) -> dict[str, Any]:
@@ -460,6 +467,114 @@ def fallback_plan(profile: DietProfile, bmi: float, bmi_category: str, targets: 
     }
 
 
+def build_food_image_prompt(profile: DietProfile) -> str:
+    """Build prompt for food image vision analysis."""
+    return f"""
+Analyze the food in this image and provide nutritional information.
+Return STRICT JSON only with keys:
+food_name, confidence, portion_assessment, estimated_calories, macro_estimate, micronutrient_estimate, health_notes, safer_swaps, limitations.
+
+User context:
+- Diet type: {profile.diet_type}
+- Goal: {profile.goal}
+- Allergies: {profile.allergies or 'None'}
+- Medical conditions: {profile.medical_conditions or 'None'}
+
+Provide:
+- food_name: Name of the food item
+- confidence: High/Medium/Low confidence level
+- portion_assessment: Portion size estimate
+- estimated_calories: Calorie range (e.g., "350-400 kcal")
+- macro_estimate: {{"protein_g": X, "carbs_g": Y, "fat_g": Z}}
+- micronutrient_estimate: Key vitamins/minerals present
+- health_notes: Health considerations for this food
+- safer_swaps: Healthier alternatives if applicable
+- limitations: Any analysis limitations or uncertainties
+
+Keep the JSON compact and valid.
+""".strip()
+
+
+def call_food_vision(food_image: Any, profile: DietProfile, api_key: str) -> dict[str, Any] | None:
+    """Call Groq vision API to analyze food image."""
+    if not api_key or not food_image:
+        return None
+    
+    import base64
+    
+    # Convert image to base64
+    image_bytes = food_image.getvalue()
+    base64_image = base64.b64encode(image_bytes).decode('utf-8')
+    
+    # Determine image format
+    image_format = food_image.type.split('/')[-1] if hasattr(food_image, 'type') else 'jpeg'
+    
+    payload = {
+        "model": VISION_MODEL,
+        "temperature": 0.3,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": build_food_image_prompt(profile)
+                    },
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": f"data:image/{image_format};base64,{base64_image}"
+                        }
+                    }
+                ]
+            }
+        ],
+    }
+    
+    try:
+        response = requests.post(
+            GROQ_API_URL,
+            headers=groq_headers(api_key),
+            json=payload,
+            timeout=90,
+        )
+        response.raise_for_status()
+        data = response.json()
+        content = data["choices"][0]["message"]["content"]
+        return extract_json_block(content)
+    except Exception as exc:
+        st.warning(f"Food vision analysis failed: {exc}")
+        return None
+
+
+def normalize_food_analysis(analysis: dict[str, Any] | None) -> dict[str, Any]:
+    """Normalize food analysis results with defaults for missing fields."""
+    if not analysis:
+        return {}
+    
+    normalized = dict(analysis)
+    normalized.setdefault("food_name", "Unknown food")
+    normalized.setdefault("confidence", "Low")
+    normalized.setdefault("portion_assessment", "Unable to assess")
+    normalized.setdefault("estimated_calories", "Unknown")
+    normalized.setdefault("macro_estimate", {"protein_g": 0, "carbs_g": 0, "fat_g": 0})
+    normalized.setdefault("micronutrient_estimate", {})
+    normalized.setdefault("health_notes", [])
+    normalized.setdefault("safer_swaps", [])
+    normalized.setdefault("limitations", ["Vision-based analysis is approximate"])
+    
+    # Ensure macro_estimate is a dict
+    if not isinstance(normalized.get("macro_estimate"), dict):
+        normalized["macro_estimate"] = {"protein_g": 0, "carbs_g": 0, "fat_g": 0}
+    
+    # Ensure lists are lists
+    for key in ["health_notes", "safer_swaps", "limitations"]:
+        if not isinstance(normalized.get(key), list):
+            normalized[key] = []
+    
+    return normalized
+
+
 def normalize_plan(plan: dict[str, Any], profile: DietProfile, bmi: float, bmi_category: str, targets: dict[str, Any]) -> dict[str, Any]:
     merged = dict(plan)
     merged.setdefault("meal_timing", build_meal_timing(profile.meals_per_day))
@@ -478,20 +593,113 @@ def normalize_plan(plan: dict[str, Any], profile: DietProfile, bmi: float, bmi_c
 
 
 def normalize_food_analysis(result: dict[str, Any] | None) -> dict[str, Any]:
+    """Normalize food analysis result, filling missing fields with defaults."""
     if not result:
         return {}
-
+    
     normalized = dict(result)
     normalized.setdefault("food_name", "Unknown food")
     normalized.setdefault("confidence", "Low")
-    normalized.setdefault("portion_assessment", "Unable to assess portion size precisely.")
-    normalized.setdefault("estimated_calories", "Estimate unavailable")
-    normalized.setdefault("macro_estimate", {})
+    normalized.setdefault("portion_assessment", "Unknown portion size")
+    normalized.setdefault("estimated_calories", "Unable to estimate")
+    normalized.setdefault("macro_estimate", {"protein_g": 0, "carbs_g": 0, "fat_g": 0})
     normalized.setdefault("micronutrient_estimate", {})
-    normalized.setdefault("health_notes", ["This is an image-based estimate, not a lab measurement."])
+    normalized.setdefault("health_notes", [])
     normalized.setdefault("safer_swaps", [])
-    normalized.setdefault("limitations", ["The image may not show hidden ingredients, oils, or sauces."])
+    normalized.setdefault("limitations", [
+        "Visual analysis only",
+        "Cannot detect hidden ingredients",
+        "Estimates may vary from actual values"
+    ])
+    
     return normalized
+
+
+def build_food_image_prompt(profile: DietProfile) -> str:
+    """Build prompt for food image analysis."""
+    return f"""
+You are a nutrition analysis AI. Analyze the food in this image and return STRICT JSON only.
+
+User context:
+- Diet type: {profile.diet_type}
+- Goal: {profile.goal}
+- Allergies: {profile.allergies or 'None'}
+- Medical conditions: {profile.medical_conditions or 'None'}
+
+Return JSON with these keys:
+food_name, confidence (Low/Medium/High), portion_assessment, estimated_calories, 
+macro_estimate (dict with protein_g, carbs_g, fat_g), 
+micronutrient_estimate (dict with key vitamins/minerals), 
+health_notes (list), safer_swaps (list), limitations (list).
+
+Keep responses realistic and acknowledge uncertainty.
+""".strip()
+
+
+def normalize_food_analysis(result: dict[str, Any] | None) -> dict[str, Any]:
+    """Normalize food analysis result with defaults."""
+    if not result:
+        return {}
+    
+    normalized = dict(result)
+    normalized.setdefault("food_name", "Unknown food")
+    normalized.setdefault("confidence", "Low")
+    normalized.setdefault("portion_assessment", "Unable to assess")
+    normalized.setdefault("estimated_calories", "Unknown")
+    normalized.setdefault("macro_estimate", {"protein_g": 0, "carbs_g": 0, "fat_g": 0})
+    normalized.setdefault("micronutrient_estimate", {})
+    normalized.setdefault("health_notes", [])
+    normalized.setdefault("safer_swaps", [])
+    normalized.setdefault("limitations", ["Analysis based on visual appearance only"])
+    return normalized
+
+
+def call_food_vision(profile: DietProfile, food_image: Any, api_key: str) -> dict[str, Any] | None:
+    """Call Groq vision API to analyze food image."""
+    if not api_key or not food_image:
+        return None
+    
+    import base64
+    
+    # Get image bytes and encode to base64
+    image_bytes = food_image.getvalue()
+    base64_image = base64.b64encode(image_bytes).decode('utf-8')
+    
+    # Determine image type
+    image_type = food_image.type if hasattr(food_image, 'type') else 'image/jpeg'
+    
+    payload = {
+        "model": "llama-3.2-90b-vision-preview",
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": build_food_image_prompt(profile)},
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": f"data:{image_type};base64,{base64_image}"
+                        }
+                    }
+                ]
+            }
+        ],
+        "temperature": 0.3,
+    }
+    
+    try:
+        response = requests.post(
+            GROQ_API_URL,
+            headers=groq_headers(api_key),
+            json=payload,
+            timeout=90,
+        )
+        response.raise_for_status()
+        data = response.json()
+        content = data["choices"][0]["message"]["content"]
+        return extract_json_block(content)
+    except Exception:
+        return None
 
 
 def render_metrics(bmi: float, bmi_category: str, targets: dict[str, Any]) -> None:
@@ -558,13 +766,8 @@ with st.sidebar:
     allergies = st.text_input("Allergies or ingredients to avoid", placeholder="e.g. peanuts, shellfish")
     medical_conditions = st.text_input("Medical conditions", placeholder="e.g. diabetes, hypertension")
     notes = st.text_area("Extra notes", placeholder="Budget, food preferences, training schedule, etc.")
-    food_image = st.file_uploader(
-        "Upload a food photo",
-        type=["png", "jpg", "jpeg", "webp"],
-        help="Upload a meal image to analyze the food, calories, macros, and likely micronutrients.",
-    )
 
-    analyze = st.button("Analyze Diet Plan", use_container_width=True, type="primary")
+    analyze = st.button("Analyze Diet Plan", width="stretch", type="primary")
 
 st.subheader("Your Diet Snapshot")
 profile = DietProfile(
@@ -599,35 +802,26 @@ for col, (label, value) in zip(summary_cols, summary_cards):
             unsafe_allow_html=True,
         )
 
-left_col, right_col = st.columns([1.2, 0.8], gap="large")
+# Create tabs for Meal Plan and Food Scan
+plan_tab, food_tab = st.tabs(["Meal Plan", "Food Scan"])
 
-with left_col:
-    plan_tab, food_tab = st.tabs(["Meal Plan", "Food Scan"])
-
-    with plan_tab:
+with plan_tab:
+    left_col, right_col = st.columns([1.2, 0.8], gap="large")
+    
+    with left_col:
         st.markdown(PANEL_OPEN, unsafe_allow_html=True)
         st.markdown("### AI Meal Plan")
-    if analyze:
-        with st.spinner("Generating your personalized diet plan …"):
-            try:
-                ai_plan = call_groq(profile, bmi, bmi_category, targets, api_key)
-            except Exception as exc:
-                ai_plan = None
-                st.warning(f"AI generation failed, so a local fallback plan is shown instead. Details: {exc}")
-    else:
-        ai_plan = None
+        if analyze:
+            with st.spinner("Generating your personalized diet plan …"):
+                try:
+                    ai_plan = call_groq(profile, bmi, bmi_category, targets, api_key)
+                except Exception as exc:
+                    ai_plan = None
+                    st.warning(f"AI generation failed, so a local fallback plan is shown instead. Details: {exc}")
+        else:
+            ai_plan = None
 
-    plan = normalize_plan(ai_plan or fallback_plan(profile, bmi, bmi_category, targets), profile, bmi, bmi_category, targets)
-
-    if food_image:
-        with st.spinner("Analyzing the food photo …"):
-            try:
-                food_analysis = normalize_food_analysis(call_food_vision(profile, food_image, api_key))
-            except Exception as exc:
-                food_analysis = normalize_food_analysis(None)
-                st.warning(f"Food image analysis failed. Details: {exc}")
-    else:
-        food_analysis = {}
+        plan = normalize_plan(ai_plan or fallback_plan(profile, bmi, bmi_category, targets), profile, bmi, bmi_category, targets)
 
         st.success(plan.get("summary", "Personalized diet plan generated."))
         st.write("**Daily target:**", f"{int(plan.get('calorie_target', targets['calorie_target']))} kcal")
@@ -653,64 +847,102 @@ with left_col:
         render_list_section("Meal Timing", plan.get("meal_timing", []))
         render_list_section("Practical Swaps", plan.get("practical_swaps", []))
 
-        if food_analysis:
-            st.markdown("### Food Photo Analysis")
-            st.success(f"Identified food: {food_analysis.get('food_name', 'Unknown food')}")
-            st.write("**Confidence:**", food_analysis.get("confidence", "Unknown"))
-            st.write("**Portion assessment:**", food_analysis.get("portion_assessment", "Unavailable"))
-            st.write("**Estimated calories:**", food_analysis.get("estimated_calories", "Unavailable"))
+        st.markdown(PANEL_CLOSE, unsafe_allow_html=True)
 
-            macro_estimate = food_analysis.get("macro_estimate", {})
-            if isinstance(macro_estimate, dict) and macro_estimate:
+    with right_col:
+        st.markdown(PANEL_OPEN, unsafe_allow_html=True)
+        st.markdown("### Guidance")
+        render_list_section("Grocery List", plan.get("grocery_list", []))
+        render_list_section("Shopping Notes", plan.get("shopping_notes", []))
+
+        st.markdown("#### Hydration")
+        st.write(plan.get("hydration", "Drink enough water throughout the day."))
+
+        warnings = plan.get("warnings", [])
+        st.markdown("#### Warnings")
+        if isinstance(warnings, list):
+            for warning in warnings:
+                st.warning(warning)
+        elif warnings:
+            st.warning(str(warnings))
+
+        render_list_section("Habit Tips", plan.get("habit_tips", []))
+        render_list_section("Daily Habits", plan.get("daily_habits", []))
+        st.markdown(PANEL_CLOSE, unsafe_allow_html=True)
+
+with food_tab:
+    st.markdown(PANEL_OPEN, unsafe_allow_html=True)
+    st.markdown("### Food Photo Analysis")
+    
+    food_image = st.file_uploader(
+        "Upload a clear photo of your meal",
+        type=["jpg", "jpeg", "png"],
+        help="Upload an image to get nutritional analysis"
+    )
+    
+    if food_image:
+        st.image(food_image, use_container_width=True)
+        
+        # Analyze the food image
+        with st.spinner("Analyzing food image..."):
+            food_analysis_result = call_food_vision(food_image, profile, api_key)
+            food_analysis = normalize_food_analysis(food_analysis_result)
+        
+        if food_analysis:
+            st.markdown("#### Analysis Results")
+            
+            # Food name and confidence
+            st.markdown(f"**Food Item:** {food_analysis.get('food_name', 'Unknown')}")
+            st.markdown(f"**Confidence:** {food_analysis.get('confidence', 'Low')}")
+            
+            # Portion and calories
+            st.markdown(f"**Portion Assessment:** {food_analysis.get('portion_assessment', 'Unable to assess')}")
+            st.markdown(f"**Estimated Calories:** {food_analysis.get('estimated_calories', 'Unknown')}")
+            
+            # Macros
+            macro_est = food_analysis.get("macro_estimate", {})
+            if macro_est:
+                st.markdown("#### Macro Estimate")
                 macro_cols = st.columns(3)
-                macro_pairs = [
-                    ("Protein", macro_estimate.get("protein_g", "n/a"), "g"),
-                    ("Carbs", macro_estimate.get("carbs_g", "n/a"), "g"),
-                    ("Fat", macro_estimate.get("fat_g", "n/a"), "g"),
+                macro_items = [
+                    ("Protein", macro_est.get("protein_g", 0), "g"),
+                    ("Carbs", macro_est.get("carbs_g", 0), "g"),
+                    ("Fat", macro_est.get("fat_g", 0), "g"),
                 ]
-                for col, (label, value, unit) in zip(macro_cols, macro_pairs):
+                for col, (label, value, unit) in zip(macro_cols, macro_items):
                     with col:
                         st.metric(label, f"{value} {unit}")
-
-            st.markdown("#### Micronutrients")
-            micronutrients = food_analysis.get("micronutrient_estimate", {})
-            render_section_list(micronutrients.items() if isinstance(micronutrients, dict) else micronutrients)
-
-            render_list_section("Health Notes", food_analysis.get("health_notes", []))
-            render_list_section("Safer Swaps", food_analysis.get("safer_swaps", []))
-            render_list_section("Analysis Limitations", food_analysis.get("limitations", []))
-
-        st.markdown(PANEL_CLOSE, unsafe_allow_html=True)
-
-    with food_tab:
-        st.markdown(PANEL_OPEN, unsafe_allow_html=True)
-        st.markdown("### Image Upload")
-        st.caption("Upload a meal photo to identify the food and estimate nutrition. Camera access is not required.")
-        if food_image:
-            st.image(food_image, use_container_width=True)
-        else:
-            st.info("Upload a clear photo of a meal from your device to analyze it.")
-        st.markdown(PANEL_CLOSE, unsafe_allow_html=True)
-
-with right_col:
-    st.markdown(PANEL_OPEN, unsafe_allow_html=True)
-    st.markdown("### Guidance")
-    render_list_section("Grocery List", plan.get("grocery_list", []))
-    render_list_section("Shopping Notes", plan.get("shopping_notes", []))
-
-    st.markdown("#### Hydration")
-    st.write(plan.get("hydration", "Drink enough water throughout the day."))
-
-    warnings = plan.get("warnings", [])
-    st.markdown("#### Warnings")
-    if isinstance(warnings, list):
-        for warning in warnings:
-            st.warning(warning)
-    elif warnings:
-        st.warning(str(warnings))
-
-    render_list_section("Habit Tips", plan.get("habit_tips", []))
-    render_list_section("Daily Habits", plan.get("daily_habits", []))
+            
+            # Micronutrients
+            micro_est = food_analysis.get("micronutrient_estimate", {})
+            if micro_est:
+                st.markdown("#### Micronutrient Estimate")
+                for nutrient, level in micro_est.items():
+                    st.write(f"- **{nutrient}:** {level}")
+            
+            # Health notes
+            health_notes = food_analysis.get("health_notes", [])
+            if health_notes:
+                st.markdown("#### Health Notes")
+                for note in health_notes:
+                    st.write(f"- {note}")
+            
+            # Safer swaps
+            safer_swaps = food_analysis.get("safer_swaps", [])
+            if safer_swaps:
+                st.markdown("#### Safer Swaps")
+                for swap in safer_swaps:
+                    st.write(f"- {swap}")
+            
+            # Limitations
+            limitations = food_analysis.get("limitations", [])
+            if limitations:
+                st.markdown("#### Analysis Limitations")
+                for limitation in limitations:
+                    st.write(f"- {limitation}")
+    else:
+        st.info("Upload a clear photo of a meal from your device to analyze it.")
+    
     st.markdown(PANEL_CLOSE, unsafe_allow_html=True)
 
 st.caption("Configure GROQ_API_KEY in the .env file to enable AI-generated recommendations.")
